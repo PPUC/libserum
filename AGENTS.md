@@ -8,13 +8,15 @@ This document explains how `libserum` works end-to-end, with emphasis on runtime
 `.clang-format`. Any code changes must be formatted accordingly before they are
 considered done.
 
-**Version rule:** `master` carries 2.99.x, the unstable development line towards
-3.0.0 (the builder API, cROMc only, no Serum V1). Raise `SERUM_VERSION_PATCH`
+**Version rule:** `master` carries 3.0.x, the stable line released as 3.0.0
+(the builder API, cROMc only, no Serum V1). Raise `SERUM_VERSION_PATCH`
 (`src/serum-version.h`) once between two pushes, in the first commit after the
-last push; later commits before the next push keep it. Within this line the
-cROMc format does not have to stay readable by the next version, as authors
-generate a new cROMc; still raise `SERUM_CONCENTRATE_VERSION` when it changes.
-The next stable release will be 3.0.0; `2.8.x` is the stable branch.
+last push; later commits before the next push keep it. A release is the tag
+`v<version>` of that version; CI makes a draft GitHub release of it, which is
+published by hand. The cROMc 3.0.0 writes is released: every later version
+reads it. A change of the format raises `SERUM_CONCENTRATE_VERSION` and keeps
+reading the released versions (see "cROMc persistence"). `2.8.x` is the branch
+of the earlier stable line.
 
 **Local notes rule:** If `AGENTS.local.md` exists in the repository root, read
 it before working. It is untracked on purpose and carries detail about this
@@ -1607,8 +1609,11 @@ removed. `src/SerumSigning.h` documents the formats.
   author), `show` and `check`.
 
 ## cROMc persistence
-Current concentrate version: **23** (`SERUM_CONCENTRATE_VERSION`). libserum
-reads the current version and the versions libserum 2.8.2 wrote (up to 9,
+Current concentrate version: **23** (`SERUM_CONCENTRATE_VERSION`), the version
+libserum 3.0.0 released: a later concentrate version must still read it, so a
+format change adds a third shape to `SerumData::serialize()` instead of
+replacing this one. libserum reads the current version and the versions
+libserum 2.8.2 wrote (up to 9,
 `SERUM_CONCENTRATE_VERSION_STABLE`; 6 was never stable and is refused). The
 development versions in between (10 to 22) are refused: they were written by
 unreleased 2.99.x builds, whose authors export the colorization again. So
