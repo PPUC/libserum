@@ -1604,6 +1604,10 @@ removed. `src/SerumSigning.h` documents the formats.
   unit tests record it instead of waiting.
 - `Serum_Load()` logs the colorization's text line by line;
   `Serum_GetColorizationText()` returns it.
+- `Serum_GetRomName()` returns the ROM name the loaded colorization stores
+  (`rname`), whatever name the file was loaded under, and "" while nothing is
+  loaded (`SerumData::Clear()` empties it). A device that keeps its only
+  colorization under a generic name learns the game from it.
 - `tools/serum-signing` makes keys and certificates: `keygen`, `public`,
   `certify` (a root key certifies an issuer or an author, an issuer an
   author), `show` and `check`.

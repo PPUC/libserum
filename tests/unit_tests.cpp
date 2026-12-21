@@ -6008,6 +6008,26 @@ static void Test_SourceBuildsTheCromsColorization(void) {
   n256::Unload();
 }
 
+// Serum_GetRomName() names the ROM the cROMc was made for, also when the file
+// was loaded under another name, and "" once nothing is loaded.
+static void Test_RomNameComesFromTheFile(void) {
+  n256::Synth s;
+  const std::filesystem::path dir = n256::Dir() / "rom_name";
+  std::filesystem::remove_all(dir);
+  CHECK(source::WriteCromc(s.Serialize(), dir, n256::kRom));
+  CHECK(Serum_GetRomName()[0] == '\0');
+  std::filesystem::create_directories(dir / "serum");
+  std::filesystem::rename(
+      dir / n256::kRom / (std::string(n256::kRom) + ".cROMc"),
+      dir / "serum" / "serum.cROMc");
+  CHECK(Serum_Load(dir.string().c_str(), "serum", n256::kBothPlanes) ==
+        &mySerum);
+  CHECK(strcmp(Serum_GetRomName(), n256::kRom) == 0);
+  Serum_Dispose();
+  CHECK(Serum_GetRomName()[0] == '\0');
+  n256::Unload();
+}
+
 // Serum_LoadFromSource() with a pup.csv: its scenes, parsed before the lookups
 // are built, give the state and output of Serum_Load() of a cROMc that carries
 // them; without a path there are no scenes.
@@ -6811,6 +6831,7 @@ static const TestCase kTests[] = {
     {"crom/settings_sprite_offsets", Test_CromSettingsSpriteOffsets},
     {"source/builds_the_croms_colorization",
      Test_SourceBuildsTheCromsColorization},
+    {"source/rom_name_comes_from_the_file", Test_RomNameComesFromTheFile},
     {"upscale/background_scene_keeps_text_shape",
      Test_BackgroundSceneKeepsTextShape},
     {"upscale/background_scene_rounds_zone_corners",

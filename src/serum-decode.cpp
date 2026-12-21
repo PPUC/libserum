@@ -8123,6 +8123,12 @@ SERUM_API const char* Serum_GetColorizationText(void) {
   SERUM_API_GUARD_END("Serum_GetColorizationText", "")
 }
 
+SERUM_API const char* Serum_GetRomName(void) {
+  SERUM_API_GUARD_START("Serum_GetRomName")
+  return g_serumData.rname;
+  SERUM_API_GUARD_END("Serum_GetRomName", "")
+}
+
 // Logs what the signature of a loaded cROMc says.
 static void LogAuthenticity(void) {
   switch (g_authenticity.authenticity) {

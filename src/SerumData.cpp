@@ -154,6 +154,8 @@ bool SerumData::ResolveLightAction(const SerumLightAction &action,
 
 void SerumData::Clear() {
   m_packingSidecarsNormalized = false;
+  // Serum_GetRomName() answers "" while nothing is loaded.
+  rname[0] = '\0';
   // Part of the colorization, not of the library: a cROM with a header older
   // than revision 20, or a v1 one, never sets it, so it has to go with the
   // rest or the next load would hash 256x64 pixels of a 128x32 frame.

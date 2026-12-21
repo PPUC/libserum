@@ -110,6 +110,16 @@ SERUM_API bool Serum_GetAuthenticity(Serum_Authenticity* authenticity);
  */
 SERUM_API const char* Serum_GetColorizationText(void);
 
+/** @brief The ROM the loaded colorization was made for, as its file says.
+ *
+ * Whatever name the file was loaded under: a device that keeps its only
+ * colorization under a generic name learns the game from it.
+ *
+ * @return the ROM name, "" while no colorization is loaded; valid until the
+ * next load or Serum_Dispose()
+ */
+SERUM_API const char* Serum_GetRomName(void);
+
 /** @brief Check the signature of a cROMc without loading it */
 SERUM_API bool Serum_CheckConcentrateSignature(
     const char* const cromcPath, Serum_Authenticity* authenticity);
