@@ -9,9 +9,10 @@ This document explains how `libserum` works end-to-end, with emphasis on runtime
 considered done.
 
 **Version rule:** `master` carries 3.0.x, the stable line released as 3.0.0
-(the builder API, cROMc only, no Serum V1). Raise `SERUM_VERSION_PATCH`
-(`src/serum-version.h`) once between two pushes, in the first commit after the
-last push; later commits before the next push keep it. A release is the tag
+(the builder API, cROMc only, no Serum V1). Ordinary commits and pushes do
+not change the version in `src/serum-version.h`: changes are collected on
+`master` after a release, and the version is raised once, in the commit that
+prepares the next release. A release is the tag
 `v<version>` of that version; CI makes a draft GitHub release of it, which is
 published by hand. The cROMc 3.0.0 writes is released: every later version
 reads it. A change of the format raises `SERUM_CONCENTRATE_VERSION` and keeps
