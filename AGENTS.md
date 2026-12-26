@@ -1412,6 +1412,67 @@ The selector must never be gated on extra-plane geometry: the whole-frame upscal
 runs precisely when there is no extra plane, and gating there silently made every
 `32p`-only colorization fall back to line doubling.
 
+### Possible improvement: a solid corner by brightness (not implemented)
+
+A candidate for `CornerIsSolid()`, open until it has been checked on more
+colorizations. The rule in force is the one described above.
+
+**The problem.** Artwork often shades its edges in the ROM, so the three pixels
+behind a corner rarely carry exactly the shade of the pixel in front of them.
+Such a corner counts as not solid and stays a square `2x2` block, although the
+shape is thick there. Large round artwork then looks stepped in `64p`, for
+example the outline of `spagb_100`'s ghost logo. The rule judges ROM shades, so
+recolouring the edge in the colorization does not change these corners.
+
+**The candidate.** The pixels behind the corner count as solid when each is at
+least half as bright as the pixel being chipped:
+
+```cpp
+return rom[behind] * 2 >= shade &&
+       rom[behind - (size_t)by * srcWidth] * 2 >= shade &&
+       rom[behind - (size_t)bx] * 2 >= shade;
+```
+
+Alternatives that were compared:
+
+- `>=` instead of `==` rounds an edge that is darker than its inside, but not a
+  bright outline around a darker inside.
+- "Lit" instead of "same shade" fails two unit tests; it is the earlier rule
+  that eroded `SUPER JACKPOT`.
+- Restricting the candidate to corners on black: 97 % of the additional corners
+  on `spagb_100` are on black anyway. The others are mostly outlines of figures
+  that gain from it, and the restriction would let the background decide how the
+  game's content is scaled, which it must not.
+
+**What is known.** All unit tests pass with the candidate. It was computed on
+recordings of `spagb_100`, `hook_501`, `rs_l6` and `t2_l8`; the frames with the
+largest differences were looked at for all but `rs_l6`, and no text was broken.
+The thin two-tone credits text of `t2_l8` is rounded slightly more. In frame
+1688 of `spagb_100`, the ghost logo, 35 red outline pixels are rounded instead of
+9, as many as under reference Scale2x. Only `spagb_100` and `hook_501` ran with
+their colorization, and nothing was checked on a real display.
+
+**What could get worse.** The rule in force protects a one-pixel stroke against
+any other shade; the candidate protects it only against much darker ones. To
+look for in particular:
+
+- thin text directly next to, or in front of, an area at least half as bright,
+  including every brighter one;
+- ROMs with four shades, where half as bright is a single step: shade 2 next to
+  shade 1, shade 3 next to shade 2;
+- small text with an outline or with two tones;
+- animations in which a corner changes between square and rounded from frame to
+  frame.
+
+**Before it is adopted.** Run recordings of more games with their colorizations
+through both rules, compare the `64p` planes and look at the frames that differ,
+covering both four- and sixteen-shade ROMs and the cases above. If it holds,
+change the rule together with two unit tests that pin it: a bright outline around
+a darker inside is rounded (fails with the rule in force), and a thin stroke next
+to a much darker area stays whole. The comment on `CornerIsSolid()`, "Selection
+and persistence" and "Upscaling" in `README.md` describe the rule and change with
+it. The `cROMc` format is not affected.
+
 ## Scene playback and options
 Scene data comes from CSV (`SceneGenerator`).
 
