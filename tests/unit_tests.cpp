@@ -806,6 +806,195 @@ static void Test_SeparatorSurvivesARowWipe(void) {
   TearDownFrame();
 }
 
+// Draw ROM shades given as text, one hex digit per pixel and '.' for black, as
+// dynamic content.
+static void DrawShades(const char* const* rows, uint32_t count) {
+  const uint32_t W = g_serumData.fwidth, H = g_serumData.fheight;
+  memset(mySerum.frame32, 0, (size_t)W * H * sizeof(uint16_t));
+  memset(sdDynaLayerMap, 0, (size_t)W * H);
+  std::fill(g_rom.begin(), g_rom.end(), 0);
+  for (uint32_t y = 0; y < count; ++y)
+    for (uint32_t x = 0; rows[y][x]; ++x) {
+      const char c = rows[y][x];
+      if (c == '.') continue;
+      const size_t i = (size_t)y * W + x;
+      g_rom[i] = (uint8_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+      mySerum.frame32[i] = (uint16_t)(0x1000 + g_rom[i]);
+      sdDynaLayerMap[i] = 1;
+    }
+  separatorMaskValid = false;
+}
+
+// The commas of a score are judged in the score's own line of text.
+//
+// Two pairs of consecutive pictures recorded from spagb_100. In each, a score
+// stands still and something else in the same columns changes: a countdown
+// right below the commas, and a ring that crosses the score in its shade.
+// Judged by columns over the full height of the display, the commas were not
+// found in the first picture and found in the second, so they jumped from
+// scaled to line doubled while the score did not change.
+static void Test_SeparatorsAreJudgedInTheirOwnLine(void) {
+  static const char* kCountdownBefore[] = {
+      "..f..fff.fff...fff.fff.fff...fff.fff.fff",
+      ".ff..f...f.....f.f.f...f.f...f.f...f.f.f",
+      "..f..fff.fff...fff.fff.fff...fff..ff.f.f",
+      "..f....f.f.f.....f.f.f...f.....f...f.f.f",
+      ".fff.fff.fff.f.fff.fff.fff.f.fff.fff.fff",
+      "............f.............f.............",
+      "......................................f.",
+      ".....................................ff.",
+      "......................................f.",
+      "......................................f.",
+      ".....................................fff",
+      "........................................",
+  };
+  static const char* kCountdownAfter[] = {
+      "..f..fff.fff...fff.fff.fff...fff.fff.fff",
+      ".ff..f...f.....f.f.f...f.f...f.f...f.f.f",
+      "..f..fff.fff...fff.fff.fff...fff..ff.f.f",
+      "..f....f.f.f.....f.f.f...f.....f...f.f.f",
+      ".fff.fff.fff.f.fff.fff.fff.f.fff.fff.fff",
+      "............f.............f.............",
+      "........................................",
+      "........................................",
+      "........................................",
+      "........................................",
+      "........................................",
+      "........................................",
+  };
+  static const char* kRingBefore[] = {
+      "............................................fff.fff.",
+      "...........................fffffffff..........f...f.",
+      "........................fff5555f5555fff......ff..ff.",
+      "......................ff5555555f44f4555ff.....f...f.",
+      "....................ff555555555f44f444455ff.fff.fff.",
+      "...................f55f55555555f44f44444f55f........",
+      "..................f577f55555555f4ff44444f335f.......",
+      ".................f57777f5555555f4ff4444f33335f......",
+      "................f5777777f555555f4ff444f3333335f.....",
+      "...............f57777777f555555f4f4444f33333335f....",
+      "..............f5...77777f555555f4f4444f333333335f...",
+      "..............f.fff.77777f55555f4f444f3333333335f...",
+      "...............fffff..7777f5555fff44f3333333333f5f..",
+      ".............ff.....ff.777f5555fff44f33333333ff25f..",
+      "............f..cccf7..f.77f5555fff44f3333333f22225f.",
+      "...........f.5cccccff7.f.77f5fffff4f333333ff222225f.",
+      "..........f.f5cccccccf7.f.7ff.....ff33333f22222225f.",
+      ".........f.f5cccccccccf7.f..........f333f2222222225f",
+      "ff.f....ff.f5ccccccccccf.ff..........fff22222222225f",
+      ".f.ff.ff.f.f5ccccccccccc.f.f..f.f.fff.f222222222225f",
+      "ff.f.f..f..f5cccccccccccf.f.f.f.f.f...f222222222225f",
+      "...f....f..f5ccccccccccf..f...ff..ff...f22222222225f",
+      "ff.f....f..f5ccccccccccf..f...f.f.f....f22222222225f",
+      "........f..fffffffffffff..f...f.f.fff..fffffffffffff",
+      "3333333.f.333333333333333.f.333333333333333333333333",
+      ".fff....f..fff.fff...fff..f..fff....................",
+      ".f......f....f.f.f...f.f..f..f.f....................",
+      ".fff.....f.fff.fff...f.f.f.f.f.f....................",
+      "...f.....f.f...f.f...f.f.f.f.f.f....................",
+      ".fff.f.f.f.fff.fff.f.fff.f.f.fff....................",
+      "....f.....f.......f.....f...........................",
+      "...........f...........f............................",
+  };
+  static const char* kRingAfter[] = {
+      "............................................fff.fff.",
+      "...........................fffffffff..........f...f.",
+      "........................fff5555f5555fff......ff..ff.",
+      "......................ff5555555f44f4555ff.....f...f.",
+      "....................ff555555555f44f444455ff.fff.fff.",
+      "...................f55f55555555f44f44444f55f........",
+      "..................f577f55555555f4ff44444f335f.......",
+      ".................f57777f5555555f4ff4444f33335f......",
+      "................f5777777f555555f4ff444f3333335f.....",
+      ".....................777f555555f4f4444f33333335f....",
+      "..............5555555..7f555555f4f4444f333333335f...",
+      "............55.......55.7f55555f4f444f3333333335f...",
+      "...........5..5f77777..5.7f5555fff44f3333333333f5f..",
+      "..........5..f5cff77777.5.f5555fff44f33333333ff25f..",
+      ".........5..f5ccccf77777.5.5555fff44f3333333f22225f.",
+      "........5...f5cccccff7777.5.5fffff4f333333ff222225f.",
+      "........5...f5cccccccf777.5.f.....ff33333f22222225f.",
+      ".......5...f5cccccccccf777.5........f333f2222222225f",
+      "ff.f...5...f5ccccccccccfff.5.........fff22222222225f",
+      ".f.ff..5...f5cccccccccccf..5..f.f.fff.f222222222225f",
+      "ff.f..5....f5cccccccccccf.f.5.f.f.f...f222222222225f",
+      "...f..5....f5ccccccccccf..f.5.ff..ff...f22222222225f",
+      "ff.f..5....f5ccccccccccf..f.5.f.f.f....f22222222225f",
+      "......5....fffffffffffff..f.5.f.f.fff..fffffffffffff",
+      "33333.5.3333333333333333333.5.3333333333333333333333",
+      ".fff..5.f..fff.fff...fff.ff.5.ff....................",
+      ".f....5.f....f.f.f...f.f.f..5..f....................",
+      ".fff...5...fff.fff...f.f.f.5.f.f....................",
+      "...f...5...f...f.f...f.f.f.5.f.f....................",
+      ".fff.f.5.f.fff.fff.f.fff.f.5.fff....................",
+      "....f...5.........f.......5.........................",
+      "........5.................5.........................",
+  };
+  struct Case {
+    const char* name;
+    const char* const* before;
+    const char* const* after;
+    uint32_t rows;
+    uint32_t x[2], y;  // the tails of the commas that have to stay marked
+  };
+  const Case cases[] = {
+      {"countdown", kCountdownBefore, kCountdownAfter, 12, {12, 26}, 5},
+      {"ring", kRingBefore, kRingAfter, 32, {4, 18}, 30},
+  };
+  for (const Case& c : cases) {
+    SetUpFrame(128, 32);  // without separators remembered from the last case
+    for (int picture = 0; picture < 2; ++picture) {
+      DrawShades(picture ? c.after : c.before, c.rows);
+      DetectSeparators(128, 32);
+      for (const uint32_t x : c.x) {
+        ++g_checks;
+        if (!separatorMask[(size_t)c.y * 128 + x])
+          Fail(__FILE__, __LINE__, "%s, picture %d: no separator at %u,%u",
+               c.name, picture, x, c.y);
+      }
+    }
+    TearDownFrame();
+  }
+}
+
+// What crosses a score covers a separator for a few frames, and is still over
+// the digits beside it when it has left the separator. Too little of the line
+// is left then to find the separator again, but the picture around it is the
+// one it was found in, and so is the decision.
+static void Test_SeparatorSurvivesAnInterruption(void) {
+  static const char* kScore[] = {
+      "fff.fff...fff.fff.fff", "f.f...f...f.f.f.f.f.f", "f.f.fff...f.f.f.f.f.f",
+      "f.f.f.....f.f.f.f.f.f", "fff.fff.f.fff.fff.fff", ".......f.............",
+  };
+  // A bar over the separator...
+  static const char* kCovered[] = {
+      "fff.f.777.ff.fff.fff.", "f.f...777.f.f.f.f.f.f", "f.f.ff777.f.f.f.f.f.f",
+      "f.f.f.777.f.f.f.f.f.f", "fff.ff777.fff.fff.fff", "......777............",
+  };
+  // ...and over the digits to either side, the separator clear of it.
+  static const char* kBeside[] = {
+      "777.fff...777.777.777", "777...f...777.777.777", "777.fff...777.777.777",
+      "777.f.....777.777.777", "777.fff.f.f77.777.777", "777....f....7.777.777",
+  };
+  const size_t tail = (size_t)5 * 128 + 7;
+  SetUpFrame(128, 32);
+  DrawShades(kScore, 6);
+  DetectSeparators(128, 32);
+  CHECK_EQ(separatorMask[tail], 1);
+  DrawShades(kCovered, 6);
+  DetectSeparators(128, 32);
+  CHECK_EQ(separatorMask[tail], 0);
+  DrawShades(kBeside, 6);
+  DetectSeparators(128, 32);
+  CHECK_EQ(separatorMask[tail], 1);
+
+  // And the memory is what does that.
+  rememberedSeparatorCount = 0;
+  DetectSeparators(128, 32);
+  CHECK_EQ(separatorMask[tail], 0);
+  TearDownFrame();
+}
+
 static void Test_SeparatorEnvelopeFollowsTheFont(void) {
   SetUpFrame(128, 32);
   struct Case {
@@ -6731,6 +6920,10 @@ static const TestCase kTests[] = {
     {"hash/frame_dword_slot_uses_high_bits", Test_FrameDwordSlotUsesHighBits},
     {"separator/not_fused_with_digit", Test_SeparatorIsNotFusedWithTheDigit},
     {"separator/survives_a_row_wipe", Test_SeparatorSurvivesARowWipe},
+    {"separator/judged_in_its_own_line",
+     Test_SeparatorsAreJudgedInTheirOwnLine},
+    {"separator/survives_an_interruption",
+     Test_SeparatorSurvivesAnInterruption},
     {"separator/envelope_follows_the_font",
      Test_SeparatorEnvelopeFollowsTheFont},
     {"separator/identical_treated_alike",

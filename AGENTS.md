@@ -1412,6 +1412,27 @@ The selector must never be gated on extra-plane geometry: the whole-frame upscal
 runs precisely when there is no extra plane, and gating there silently made every
 `32p`-only colorization fall back to line doubling.
 
+### Thousands separators
+
+`DetectSeparators()` finds the commas of scores before the upscale, so that
+Scale2x does not join them to the digit beside them. It reads lit dynamic
+content only, by the ROM's shade. `FindSeparatorShapes()` splits that into
+connected shapes, `InOneLineOfText()` links the glyphs that stand side by side
+on the same rows into lines, and every separator is judged in its own line:
+where the row of glyph bottoms is, and what narrow, short shape hangs below it.
+Other content can take part only by touching a glyph, which then leaves the
+line. Before, the columns of a shade were grouped over the full height of the
+display, so a countdown below a score or a ring crossing it decided whether the
+commas of an unchanged score were found
+(`separator/judged_in_its_own_line`).
+
+A separator that was found is remembered with its pixels and a margin of one
+row and two columns. It stays marked while that window is unchanged, and it is
+marked again when the window is back to what it was
+(`separator/survives_a_row_wipe`, `separator/survives_an_interruption`). At most
+`kSeparatorMaxRemembered` are kept; those whose window differs are the first to
+go.
+
 ### Possible improvement: a solid corner by brightness (not implemented)
 
 A candidate for `CornerIsSolid()`, open until it has been checked on more

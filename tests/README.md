@@ -91,6 +91,8 @@ explains the rule; if the test fails, read that commit message first.
 | `separator/still_casts_a_shadow` | it carries its dyna layer, so the shadow pass still gives it a shadow, following the rounded shape |
 | `separator/identical_treated_alike` | the same separator drawn twice on one line is treated the same way, whatever digits sit beside it |
 | `separator/survives_a_row_wipe` | a score wiped away one row at a time keeps its commas while the picture around them is untouched, and stops keeping them when the wipe arrives |
+| `separator/judged_in_its_own_line` | a comma is judged in the line of text it belongs to: a countdown right below a score, or a ring crossing it in its shade, does not decide whether the commas of an unchanged score are found |
+| `separator/survives_an_interruption` | a comma covered for a few frames keeps its decision as soon as the picture around it is the one it was found in, even while the digits beside it are still covered |
 
 Not everything here is a past bug. The rest covers behaviour that had no test at
 all and would fail quietly — a rotation that ticks at the wrong rate looks like a slow machine,

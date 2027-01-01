@@ -904,32 +904,20 @@ uint32_t separatorPixelCount = 0;
 // would be paid dozens of times a frame on the Pi.
 uint32_t* separatorRowCount = NULL;
 uint8_t* separatorDescends = NULL;
-// Distinct colours in the frame, for the per-colour separator analysis.
-static const uint32_t kSeparatorMaxColors = 64;
-// Pixels a bottom line must carry before it can hold a separator.
+// Pixels a bottom line must carry before it can hold a separator. Dithered
+// artwork carries one to five pixels of a shade per row, and at that size the
+// comparison of two rows is decided by noise. Real text clears this: the score
+// on spagb_100 frame 241 has 23.
 static const uint32_t kSeparatorMinBaseline = 8;
-// How much taller than the glyphs a column may be before it is something else
-// standing next to them. A run of text is one type size:
-// digits of a score all cover much the same rows, and a comma covers fewer. A
-// rule, a border, a divider or a bargraph covers far more, and it is not part
-// of the number it happens to touch.
-//
-// This is what bounds the window each separator is judged in. A thousands
-// separator sits inside a number, three digits from its end, so only the
-// number around it can say where the bottom line is -- and a group's row band
-// is the rows it covers without a break, so anything taller dragged into the
-// group drags the bottom line with it.
-//
-// im_185ve frames 506 and 507 show the same "4,076,760" beside the same
-// divider, two columns past the last digit and well inside the gap that still
-// reads as one run. In 507 the divider is dynamic content and joined the score:
-// the band became the full height of the display, the bottom line became the
-// last row with one pixel on it, and neither comma was filtered. In 506 the
-// divider is static, the band was the score's own six rows, and both were.
-static const uint32_t kSeparatorHeightMultiple = 2;
-// Enough columns to take a representative height from; a run wider than this
-// is sampled by its first entries, which is plenty for a line of text.
-static const uint32_t kSeparatorMaxColumnSamples = 256;
+// The least height of a glyph, in rows. The smallest score fonts have five;
+// what is flatter is a separator, a full stop or dithered artwork.
+static const uint32_t kSeparatorMinGlyphHeight = 4;
+// Blank columns that may lie between two glyphs of one line, as a multiple of
+// their height. Room for a glyph and a separator: a score stays one line when
+// something drawn across it, in the same shade, covers a digit.
+static const uint32_t kSeparatorGapMultiple = 2;
+// A number with a separator has four digits or more. Two of them may touch.
+static const uint32_t kSeparatorMinGlyphs = 3;
 // A separator is a handful of pixels; anything that grows past this is not
 // one, and only its descending columns are taken.
 static const uint32_t kSeparatorMaxComponent = 12;
@@ -964,22 +952,22 @@ struct RememberedSeparator {
 RememberedSeparator rememberedSeparators[kSeparatorMaxRemembered];
 uint32_t rememberedSeparatorCount = 0;
 
-uint16_t* separatorColors = NULL;
-// Per colour per column, kSeparatorMaxColors + 1 blocks of W each.
-//
-// separatorColPresent holds the longest UNBROKEN run of rows the colour covers
-// in that column, not how many rows it covers in total. Two lines of text in
-// one dynamic zone put two runs in the same column, and their total would be
-// twice a glyph -- so a threshold built on it would grow with every line added
-// and stop telling a divider from the text. The longest run is the height of
-// one glyph however many lines there are.
-//
-// The other two are what it takes to measure that in the single row-major pass:
-// the run in progress, and the last row the colour was seen in.
-uint8_t* separatorColPresent = NULL;
-uint8_t* separatorColRun = NULL;
-uint8_t* separatorColLastRow = NULL;
-uint16_t* separatorTextFrame = NULL;  // the 32p plane, lit dynamic pixels only
+// A connected piece of one shade: a glyph, a separator, several of them where
+// they touch, or anything else in the dynamic content.
+struct SeparatorShape {
+  uint32_t n;       // pixels
+  uint32_t parent;  // union-find, first for the pixels and then for the line
+  uint32_t next;    // the next shape that starts in the same column
+  uint32_t inLine;  // the next shape of the same line
+  uint32_t line;    // the line it was last judged in
+  uint16_t shade;
+  uint16_t x0, y0, x1, y1;
+};
+// Shapes are numbered from 1; 0 is a pixel without text.
+SeparatorShape* separatorShapes = NULL;
+uint32_t* separatorShapeOf = NULL;     // the shape of each pixel
+uint32_t* separatorShapeStart = NULL;  // the first shape of each column
+uint16_t* separatorTextFrame = NULL;   // the 32p plane, lit dynamic pixels only
 // The ROM frame currently being colorized, or NULL outside a colorize call.
 //
 // Scale2xPreserve needs it. Its rule is that a pixel the source lit must not be
@@ -1883,10 +1871,9 @@ void Serum_free(void) {
   Free_element((void**)&separatorOnlyFrame);
   Free_element((void**)&separatorRowCount);
   Free_element((void**)&separatorDescends);
-  Free_element((void**)&separatorColors);
-  Free_element((void**)&separatorColPresent);
-  Free_element((void**)&separatorColRun);
-  Free_element((void**)&separatorColLastRow);
+  Free_element((void**)&separatorShapes);
+  Free_element((void**)&separatorShapeOf);
+  Free_element((void**)&separatorShapeStart);
   Free_element((void**)&separatorTextFrame);
   romFrameForUpscale = NULL;
   Free_element((void**)&upscaleIndexPlane);
@@ -2678,12 +2665,121 @@ static bool SeparatorWindowUnchanged(const uint16_t* f, uint32_t W, uint32_t H,
   return true;
 }
 
+static uint32_t FindSeparatorRoot(uint32_t i) {
+  SeparatorShape* const shapes = separatorShapes;
+  while (shapes[i].parent != i) {
+    shapes[i].parent = shapes[shapes[i].parent].parent;
+    i = shapes[i].parent;
+  }
+  return i;
+}
+
+// The lower number stays the root, so a root is always the first of its set.
+static uint32_t JoinSeparatorShapes(uint32_t a, uint32_t b) {
+  a = FindSeparatorRoot(a);
+  b = FindSeparatorRoot(b);
+  if (a == b) return a;
+  if (b < a) std::swap(a, b);
+  separatorShapes[b].parent = a;
+  return a;
+}
+
+// Split the text into its connected shapes, each of one shade, and link them by
+// the column they start in. Returns how many there are.
+//
+// One pass over the pixels and one over the shapes. Only lit dynamic pixels
+// cost more than a comparison.
+static uint32_t FindSeparatorShapes(const uint16_t* f, uint32_t W, uint32_t H) {
+  SeparatorShape* const shapes = separatorShapes;
+  uint32_t* const shapeOf = separatorShapeOf;
+  uint32_t count = 0;
+  for (uint32_t y = 0; y < H; ++y)
+    for (uint32_t x = 0; x < W; ++x) {
+      const size_t i = (size_t)y * W + x;
+      const uint16_t c = f[i];
+      if (!c) {
+        shapeOf[i] = 0;
+        continue;
+      }
+      // The pixel above touches the three others that were visited, so they are
+      // one shape already. So are the one to the left and the one above it.
+      uint32_t at = 0;
+      if (y > 0 && f[i - W] == c) {
+        at = shapeOf[i - W];
+      } else {
+        if (x > 0 && f[i - 1] == c)
+          at = shapeOf[i - 1];
+        else if (x > 0 && y > 0 && f[i - W - 1] == c)
+          at = shapeOf[i - W - 1];
+        if (y > 0 && x + 1 < W && f[i - W + 1] == c)
+          at = at ? JoinSeparatorShapes(at, shapeOf[i - W + 1])
+                  : shapeOf[i - W + 1];
+      }
+      if (!at) {
+        at = ++count;
+        shapes[at] = {0, at,          0,           0,           0,
+                      c, (uint16_t)x, (uint16_t)y, (uint16_t)x, (uint16_t)y};
+      }
+      shapeOf[i] = at;
+      SeparatorShape& s = shapes[at];
+      s.n++;
+      if (x < s.x0) s.x0 = (uint16_t)x;
+      if (x > s.x1) s.x1 = (uint16_t)x;
+      s.y1 = (uint16_t)y;
+    }
+
+  // Collect what was joined in its root and point every pixel at it.
+  for (uint32_t i = count; i > 0; --i) {
+    const uint32_t root = FindSeparatorRoot(i);
+    if (root == i) continue;
+    SeparatorShape& r = shapes[root];
+    const SeparatorShape& s = shapes[i];
+    r.n += s.n;
+    if (s.x0 < r.x0) r.x0 = s.x0;
+    if (s.x1 > r.x1) r.x1 = s.x1;
+    if (s.y0 < r.y0) r.y0 = s.y0;
+    if (s.y1 > r.y1) r.y1 = s.y1;
+  }
+  for (size_t i = 0; i < (size_t)W * H; ++i)
+    if (shapeOf[i]) shapeOf[i] = FindSeparatorRoot(shapeOf[i]);
+
+  for (uint32_t x = 0; x < W; ++x) separatorShapeStart[x] = 0;
+  for (uint32_t i = 1; i <= count; ++i) {
+    SeparatorShape& s = shapes[i];
+    if (s.parent != i) {
+      s.n = 0;  // part of another
+      continue;
+    }
+    s.next = separatorShapeStart[s.x0];
+    separatorShapeStart[s.x0] = i;
+  }
+  return count;
+}
+
+static uint32_t SeparatorShapeHeight(const SeparatorShape& s) {
+  return (uint32_t)(s.y1 - s.y0) + 1;
+}
+
+// Do two glyphs stand in one line of text? They do when they have the same
+// shade, start in the same row and end in the same row. A large font is drawn
+// with a row more or less here and there, and a glyph that a separator touches
+// ends where the separator does.
+static bool InOneLineOfText(const SeparatorShape& a, const SeparatorShape& b) {
+  if (a.shade != b.shade) return false;
+  const uint32_t ha = SeparatorShapeHeight(a), hb = SeparatorShapeHeight(b);
+  const uint32_t lower = std::min(ha, hb);
+  if (lower < kSeparatorMinGlyphHeight) return false;
+  const uint32_t top = a.y0 < b.y0 ? b.y0 - a.y0 : a.y0 - b.y0;
+  const uint32_t bottom = a.y1 < b.y1 ? b.y1 - a.y1 : a.y1 - b.y1;
+  return top <= lower / 8 && bottom <= std::max(1u, lower / 4);
+}
+
 static uint32_t DetectSeparators(uint32_t W, uint32_t H) {
   // Not needed on a real machine with line doubling for better performance.
   if (is_real_machine()) return 0;
   if (!separatorMask || !mySerum.frame32) return 0;
-  if (!separatorRowCount || !separatorDescends || !separatorColors) return 0;
-  if (!separatorColPresent) return 0;
+  if (!separatorRowCount || !separatorDescends) return 0;
+  if (!separatorShapes || !separatorShapeOf || !separatorShapeStart) return 0;
   memset(separatorMask, 0, (size_t)W * H);
   separatorPixelCount = 0;
   if (!separatorTextFrame || !sdDynaLayerMap) return 0;
@@ -2735,294 +2831,240 @@ static uint32_t DetectSeparators(uint32_t W, uint32_t H) {
   if (!anyText) return 0;
   const uint16_t* f = textFrame;
 
-  // Distinct colours and their per-row counts, in one pass over the frame.
-  // Walking the frame once per colour costs 64 us on a Cortex-A53, more than
-  // the entire upscale; the run-length cache below collapses almost every
-  // lookup, because a DMD frame is long runs of one colour. The cap keeps a
-  // pathological frame bounded.
-  uint32_t ncolors = 0;
-  uint32_t* const counts = separatorRowCount;  // ncolors blocks of H
-  uint16_t lastColor = 0;
-  uint32_t lastSlot = UINT32_MAX;
-  for (uint32_t y = 0; y < H; ++y) {
-    const uint16_t* row = f + (size_t)y * W;
-    for (uint32_t x = 0; x < W; ++x) {
-      const uint16_t c = row[x];
-      if (!c) continue;  // black is never text
-      uint32_t slot;
-      if (c == lastColor && lastSlot != UINT32_MAX) {
-        slot = lastSlot;
-      } else {
-        for (slot = 0; slot < ncolors; ++slot)
-          if (separatorColors[slot] == c) break;
-        if (slot == ncolors) {
-          if (ncolors == kSeparatorMaxColors) continue;
-          separatorColors[ncolors] = c;
-          memset(counts + (size_t)ncolors * H, 0, H * sizeof(uint32_t));
-          memset(separatorColPresent + (size_t)ncolors * W, 0, W);
-          memset(separatorColRun + (size_t)ncolors * W, 0, W);
-          // 0xff so the first row seen cannot look like a continuation.
-          memset(separatorColLastRow + (size_t)ncolors * W, 0xff, W);
-          ncolors++;
-        }
-        lastColor = c;
-        lastSlot = slot;
-      }
-      counts[(size_t)slot * H + y]++;
-      {
-        const size_t at = (size_t)slot * W + x;
-        uint8_t& longest = separatorColPresent[at];
-        uint8_t& running = separatorColRun[at];
-        uint8_t& lastRow = separatorColLastRow[at];
-        running =
-            (lastRow != 0xff && (uint32_t)lastRow + 1 == y && running < 255)
-                ? (uint8_t)(running + 1)
-                : 1;
-        lastRow = (uint8_t)y;
-        if (running > longest) longest = running;
-      }
-    }
+  // Every separator is judged in the line of text it belongs to, and in nothing
+  // else.
+  //
+  // What decides is counted per row: where the line of glyph bottoms is, and
+  // what hangs below it. Taken over more than the line, other content in the
+  // same columns takes part in it. That was the case here twice. Counted across
+  // the full width, an animation on one side moved the bottom line of static
+  // text on the other. Counted over the full height of a group of columns, the
+  // commas of a score that did not change were found in one frame and not in
+  // the next: on spagb_100, when a countdown under the score had a pixel in the
+  // row of the comma's tail or right below it, and when a ring grew across the
+  // score in its shade. Keeping a separator once it was found does not help
+  // there, as it was not found in the first of the two frames.
+  //
+  // So the shapes come first, and a line is the glyphs that stand side by side
+  // on the same rows (InOneLineOfText()). Something else can only take part in
+  // it by touching a glyph, and then that glyph leaves the line, not the line
+  // its place. A divider beside a score is no part of it either: im_185ve
+  // frames 506 and 507 show the same "4,076,760" beside the same divider, which
+  // is dynamic content in one of them only, and both commas are found in both.
+  SeparatorShape* const shapes = separatorShapes;
+  const uint32_t* const shapeOf = separatorShapeOf;
+  const uint32_t nshapes = FindSeparatorShapes(f, W, H);
+  for (uint32_t i = 1; i <= nshapes; ++i) {
+    const SeparatorShape& a = shapes[i];
+    if (!a.n || SeparatorShapeHeight(a) < kSeparatorMinGlyphHeight) continue;
+    const uint32_t last =
+        std::min(W - 1, (uint32_t)a.x1 + 1 +
+                            SeparatorShapeHeight(a) * kSeparatorGapMultiple);
+    for (uint32_t x = a.x0; x <= last; ++x)
+      for (uint32_t k = separatorShapeStart[x]; k; k = shapes[k].next)
+        if (k != i && InOneLineOfText(a, shapes[k])) JoinSeparatorShapes(i, k);
+  }
+
+  // A root is the first shape of its line, and the others follow it in order.
+  for (uint32_t i = nshapes; i > 0; --i) {
+    if (!shapes[i].n) continue;
+    const uint32_t root = FindSeparatorRoot(i);
+    if (root == i) continue;
+    shapes[i].inLine = shapes[root].inLine;
+    shapes[root].inLine = i;
   }
 
   uint32_t found = 0;
   // What this frame decided, so it can be carried into the next one.
   static RememberedSeparator carried[kSeparatorMaxRemembered];
   uint32_t ncarried = 0;
-  for (uint32_t ci = 0; ci < ncolors; ++ci) {
-    const uint16_t color = separatorColors[ci];
-    const uint32_t* const rowCount = counts + (size_t)ci * H;
-    uint32_t total = 0;
-    for (uint32_t y = 0; y < H; ++y) total += rowCount[y];
-    if (total < 4) continue;  // too little of this colour to be a line of text
+  for (uint32_t line = 1; line <= nshapes; ++line) {
+    // A glyph on its own is no line of text, and neither is anything flatter.
+    if (!shapes[line].n || shapes[line].parent != line || !shapes[line].inLine)
+      continue;
+    const uint16_t color = shapes[line].shade;
+    uint32_t g0 = W, g1 = 0, r0 = H, r1 = 0, total = 0, glyphs = 0;
+    const auto take = [&](uint32_t i) {
+      SeparatorShape& s = shapes[i];
+      s.line = line;
+      total += s.n;
+      glyphs++;
+      g0 = std::min(g0, (uint32_t)s.x0);
+      g1 = std::max(g1, (uint32_t)s.x1);
+      r0 = std::min(r0, (uint32_t)s.y0);
+      r1 = std::max(r1, (uint32_t)s.y1);
+    };
+    for (uint32_t i = line; i; i = shapes[i].inLine) take(i);
+    if (glyphs < kSeparatorMinGlyphs || total < kSeparatorMinBaseline) continue;
+    // The separators that touch no glyph: a small shape between the glyphs that
+    // shares a row with them.
+    {
+      const uint32_t x0 = g0, x1 = g1, y0 = r0, y1 = r1;
+      for (uint32_t x = x0; x <= x1; ++x)
+        for (uint32_t k = separatorShapeStart[x]; k; k = shapes[k].next) {
+          const SeparatorShape& s = shapes[k];
+          if (s.line == line || s.shade != color) continue;
+          if (s.n > kSeparatorMaxComponent || s.x1 - s.x0 + 1 > 2) continue;
+          if (s.y0 > y1 || s.y1 < y0) continue;
+          take(k);
+        }
+    }
 
-    // Group the colour's columns first, and find the text's bottom line inside
-    // each group rather than across the frame.
+    const auto inLine = [&](uint32_t x, uint32_t y) {
+      const uint32_t i = shapeOf[(size_t)y * W + x];
+      return i && shapes[i].line == line;
+    };
+    uint32_t* const groupRow = separatorRowCount;
+    for (uint32_t y = r0; y <= r1; ++y) {
+      uint32_t n = 0;
+      for (uint32_t x = g0; x <= g1; ++x)
+        if (inLine(x, y)) n++;
+      groupRow[y] = n;
+    }
+
+    // The bottom line: the lowest row that carries enough pixels to be a
+    // row of glyph bottoms, with far fewer in the row below it. That is
+    // what a descender row looks like: a comma or two against a row of
+    // glyph bottoms.
     //
-    // Everything below is decided from pixel counts per row, and taking those
-    // across the full width couples parts of the frame that have nothing to do
-    // with each other: an animation playing on one side moved the bottom line
-    // and flipped separator decisions in static text on the other, so the text
-    // flickered in the 64p output while the 32p sat still. Characters within a
-    // run of text sit a column or two apart, separate elements much further,
-    // so grouping by column gap keeps each decision local to its own text.
-    const uint8_t* const present = separatorColPresent + (size_t)ci * W;
-    const uint32_t kGap = 2;  // columns of space that still read as one run
-    for (uint32_t runStart = 0; runStart < W; ++runStart) {
-      if (!present[runStart]) continue;
-      uint32_t runEnd = runStart;
-      for (;;) {
-        uint32_t probe = runEnd + 1;
-        while (probe < W && probe - runEnd <= kGap && !present[probe]) probe++;
-        if (probe < W && probe - runEnd <= kGap && present[probe])
-          runEnd = probe;
-        else
+    // Comparing neighbouring rows rather than each row against the line's
+    // peak matters for stability. The peak moves whenever anything in the
+    // line is occluded -- a ball crossing "BALL SAVE" hides part of the
+    // text, the peak drops, the bottom line moves up, and rows that are
+    // really glyph bottoms start looking like descenders. The marks then
+    // flicker on and off as the object passes, in text whose own pixels
+    // never changed. A ratio between adjacent rows moves with both rows
+    // at once, so it stays put.
+    //
+    // A separator hangs no further below the line than its own height, so the
+    // search ends there. How tall it may be scales with the line: a comma is
+    // roughly a quarter of the text height, so a tall font draws a taller one.
+    const uint32_t maxRise = std::max(1u, (r1 - r0 + 1) / 4);
+    uint32_t baseline = r1;
+    for (uint32_t y = r1; y > r0 && r1 - y <= maxRise; --y)
+      if (groupRow[y - 1] >= kSeparatorMinBaseline &&
+          groupRow[y] * 3 <= groupRow[y - 1]) {
+        baseline = y - 1;
+        break;
+      }
+    if (baseline == r1) continue;
+
+    // How far above the bottom line a separator may start follows from that.
+    const uint32_t highest = (baseline >= maxRise) ? baseline - maxRise : 0;
+    uint8_t* const descends = separatorDescends;
+    memset(descends + g0, 0, g1 - g0 + 1);
+    for (uint32_t x = g0; x <= g1; ++x) {
+      bool below = false;
+      for (uint32_t y = baseline + 1; y <= r1; ++y)
+        if (inLine(x, y)) {
+          below = true;
           break;
-      }
-
-      // The run reaches as far as the spacing allows; the window a separator is
-      // judged in is narrower than that. Cut the run wherever a column stands
-      // far taller than the glyphs around it -- what remains on either side is
-      // a line of one type size, which is what has a bottom line worth finding.
-      //
-      // Measured against the upper quartile of the columns' glyph heights, not
-      // their median. A glyph's vertical strokes cover its whole height while
-      // the columns between them cover two or three rows, so the median
-      // describes the gaps inside the letters rather than the letters, and
-      // cutting on it would cut the letters apart.
-      uint32_t heights[kSeparatorMaxColumnSamples];
-      uint32_t nHeights = 0;
-      for (uint32_t x = runStart;
-           x <= runEnd && nHeights < kSeparatorMaxColumnSamples; ++x)
-        if (present[x]) heights[nHeights++] = present[x];
-      std::sort(heights, heights + nHeights);
-      const uint32_t glyphHeight = nHeights ? heights[nHeights * 3 / 4] : 0;
-      const uint32_t maxColumnHeight = glyphHeight * kSeparatorHeightMultiple;
-
-      uint32_t g0 = runStart;
-      while (g0 <= runEnd) {
-        while (g0 <= runEnd && (!present[g0] || present[g0] > maxColumnHeight))
-          ++g0;
-        if (g0 > runEnd) break;
-        uint32_t g1 = g0;
-        for (uint32_t x = g0; x <= runEnd; ++x) {
-          if (present[x] && present[x] <= maxColumnHeight)
-            g1 = x;
-          else if (present[x])
-            break;  // a taller column ends the window
         }
-
-        uint32_t* const groupRow =
-            separatorRowCount + (size_t)kSeparatorMaxColors * H;
-        for (uint32_t y = 0; y < H; ++y) {
-          uint32_t n = 0;
-          for (uint32_t x = g0; x <= g1; ++x)
-            if (f[(size_t)y * W + x] == color) n++;
-          groupRow[y] = n;
+      if (!below) continue;
+      uint32_t topRow = r1;
+      for (uint32_t y = r0; y <= r1; ++y)
+        if (inLine(x, y)) {
+          topRow = y;
+          break;
         }
+      if (topRow >= highest) descends[x] = 1;
+    }
 
-        for (uint32_t r0 = 0; r0 < H; ++r0) {
-          if (!groupRow[r0]) continue;
-          uint32_t r1 = r0;
-          while (r1 + 1 < H && groupRow[r1 + 1]) r1++;
-
-          // The bottom line, found by walking up from the last row while each
-          // row holds far less than the one above it. That is what a descender
-          // row looks like: a comma or two against a row of glyph bottoms.
+    for (uint32_t c0 = g0; c0 <= g1; ++c0) {
+      if (!descends[c0]) continue;
+      uint32_t c1 = c0;
+      while (c1 + 1 <= g1 && descends[c1 + 1]) c1++;
+      if (c1 - c0 + 1 <= 2) {  // wider than this is not a separator
+        // ...and a separator is short. Height was unbounded, so a tall
+        // thin feature whose column runs below the bottom line
+        // qualified as one enormous comma: the highlighted border down
+        // the side of a tab on Iron Man's settings screen was marked
+        // over its whole length and line doubled, which made it read as
+        // blocks instead of a scaled edge.
+        //
+        // Judged on the whole run, not per column: dropping a single
+        // column would split a run too wide to be a separator into
+        // narrow pieces that then qualify, marking more rather than
+        // less.
+        uint32_t top = r1, bottom = r0;
+        for (uint32_t x = c0; x <= c1; ++x)
+          for (uint32_t y = r0; y <= r1; ++y)
+            if (inLine(x, y)) {
+              if (y < top) top = y;
+              if (y > bottom) bottom = y;
+            }
+        if (bottom - top + 1 <= maxRise + 2) {
+          // Take the whole separator, not just the columns that reach
+          // below the bottom line. A comma's body sits ON that line, so
+          // its column does not descend and was left out -- half of it
+          // stamped back and half of it scaled, meeting at a corner.
+          // Both halves have to be in the mask for it to be scaled as
+          // one shape.
           //
-          // Comparing neighbouring rows rather than each row against the band's
-          // peak matters for stability. The peak moves whenever anything in the
-          // run is occluded -- a ball crossing "BALL SAVE" hides part of the
-          // text, the peak drops, the bottom line moves up, and rows that are
-          // really glyph bottoms start looking like descenders. The marks then
-          // flicker on and off as the object passes, in text whose own pixels
-          // never changed. A ratio between adjacent rows moves with both rows
-          // at once, so it stays put.
-          uint32_t baseline = r1;
-          while (baseline > r0 &&
-                 groupRow[baseline] * 3 <= groupRow[baseline - 1])
-            --baseline;
-
-          // A separator only means something under a line of text, and a line
-          // of text puts a row of glyph bottoms on its bottom line. Dithered
-          // artwork does not: a scattered colour carries one to five pixels per
-          // row, and at that size the ratio above is decided by noise -- one
-          // frame of an animation reads as having a descender and the next does
-          // not, so marks flicker on artwork that never moved. Real text clears
-          // this comfortably: the score on spagb_100 frame 241 has 23.
-          if (baseline < r1 && groupRow[baseline] >= kSeparatorMinBaseline) {
-            // How far above the bottom line a separator may start scales with
-            // the band: a comma is roughly a quarter of the text height, so a
-            // tall font draws a taller comma.
-            const uint32_t maxRise = std::max(1u, (r1 - r0 + 1) / 4);
-            const uint32_t highest =
-                (baseline >= maxRise) ? baseline - maxRise : 0;
-            uint8_t* const descends = separatorDescends;
-            memset(descends + g0, 0, g1 - g0 + 1);
-            for (uint32_t x = g0; x <= g1; ++x) {
-              bool below = false;
-              for (uint32_t y = baseline + 1; y <= r1; ++y)
-                if (f[(size_t)y * W + x] == color) {
-                  below = true;
-                  break;
-                }
-              if (!below) continue;
-              uint32_t topRow = r1;
-              for (uint32_t y = r0; y <= r1; ++y)
-                if (f[(size_t)y * W + x] == color) {
-                  topRow = y;
-                  break;
-                }
-              if (topRow >= highest) descends[x] = 1;
+          // Grown by connection rather than guessed: the pixel beside a
+          // comma's tail is as often a digit as it is the comma. If the
+          // shape it grows into does not fit what a separator can be,
+          // it is something else -- a descender joined to its letter --
+          // and only the descending columns are taken, as before.
+          uint32_t comp[kSeparatorMaxComponent];
+          uint32_t n = 0;
+          bool tooBig = false;
+          const auto push = [&](uint32_t idx) {
+            for (uint32_t k = 0; k < n; ++k)
+              if (comp[k] == idx) return;
+            if (n == kSeparatorMaxComponent) {
+              tooBig = true;
+              return;
             }
-
-            for (uint32_t c0 = g0; c0 <= g1; ++c0) {
-              if (!descends[c0]) continue;
-              uint32_t c1 = c0;
-              while (c1 + 1 <= g1 && descends[c1 + 1]) c1++;
-              if (c1 - c0 + 1 <= 2) {  // wider than this is not a separator
-                // ...and a separator is short. Height was unbounded, so a tall
-                // thin feature whose column runs below the bottom line
-                // qualified as one enormous comma: the highlighted border down
-                // the side of a tab on Iron Man's settings screen was marked
-                // over its whole length and line doubled, which made it read as
-                // blocks instead of a scaled edge.
-                //
-                // Judged on the whole run, not per column: dropping a single
-                // column would split a run too wide to be a separator into
-                // narrow pieces that then qualify, marking more rather than
-                // less.
-                uint32_t top = r1, bottom = r0;
-                for (uint32_t x = c0; x <= c1; ++x)
-                  for (uint32_t y = r0; y <= r1; ++y)
-                    if (f[(size_t)y * W + x] == color) {
-                      if (y < top) top = y;
-                      if (y > bottom) bottom = y;
-                    }
-                if (bottom - top + 1 <= maxRise + 2) {
-                  // Take the whole separator, not just the columns that reach
-                  // below the bottom line. A comma's body sits ON that line, so
-                  // its column does not descend and was left out -- half of it
-                  // stamped back and half of it scaled, meeting at a corner.
-                  // Both halves have to be in the mask for it to be scaled as
-                  // one shape.
-                  //
-                  // Grown by connection rather than guessed: the pixel beside a
-                  // comma's tail is as often a digit as it is the comma. If the
-                  // shape it grows into does not fit what a separator can be,
-                  // it is something else -- a descender joined to its letter --
-                  // and only the descending columns are taken, as before.
-                  uint32_t comp[kSeparatorMaxComponent];
-                  uint32_t n = 0;
-                  bool tooBig = false;
-                  const auto push = [&](uint32_t idx) {
-                    for (uint32_t k = 0; k < n; ++k)
-                      if (comp[k] == idx) return;
-                    if (n == kSeparatorMaxComponent) {
-                      tooBig = true;
-                      return;
-                    }
-                    comp[n++] = idx;
-                  };
-                  for (uint32_t x = c0; x <= c1; ++x)
-                    for (uint32_t y = r0; y <= r1; ++y)
-                      if (f[(size_t)y * W + x] == color)
-                        push((uint32_t)(y * W + x));
-                  for (uint32_t k = 0; k < n && !tooBig; ++k) {
-                    const uint32_t cx = comp[k] % W, cy = comp[k] / W;
-                    for (int oy = -1; oy <= 1; ++oy)
-                      for (int ox = -1; ox <= 1; ++ox) {
-                        const int32_t nx = (int32_t)cx + ox,
-                                      ny = (int32_t)cy + oy;
-                        if (nx < 0 || ny < 0 || nx >= (int32_t)W ||
-                            ny >= (int32_t)H)
-                          continue;
-                        if (f[(size_t)ny * W + nx] == color)
-                          push((uint32_t)(ny * W + nx));
-                      }
-                  }
-                  uint32_t cminx = W, cmaxx = 0, cminy = H, cmaxy = 0;
-                  for (uint32_t k = 0; k < n; ++k) {
-                    const uint32_t cx = comp[k] % W, cy = comp[k] / W;
-                    if (cx < cminx) cminx = cx;
-                    if (cx > cmaxx) cmaxx = cx;
-                    if (cy < cminy) cminy = cy;
-                    if (cy > cmaxy) cmaxy = cy;
-                  }
-                  const bool wholeShapeFits =
-                      !tooBig && (cmaxx - cminx + 1) <= 2 &&
-                      (cmaxy - cminy + 1) <= maxRise + 2;
-                  uint32_t taken[kSeparatorMaxComponent];
-                  uint32_t ntaken = 0;
-                  const auto mark = [&](uint32_t idx) {
-                    if (ntaken < kSeparatorMaxComponent) taken[ntaken++] = idx;
-                    if (separatorMask[idx]) return;
-                    separatorMask[idx] = 1;
-                    if (separatorPixelCount < kSeparatorMaxPixels)
-                      separatorPixels[separatorPixelCount++] = idx;
-                  };
-                  if (wholeShapeFits) {
-                    for (uint32_t k = 0; k < n; ++k) mark(comp[k]);
-                  } else {
-                    for (uint32_t x = c0; x <= c1; ++x)
-                      for (uint32_t y = r0; y <= r1; ++y)
-                        if (f[(size_t)y * W + x] == color)
-                          mark((uint32_t)(y * W + x));
-                  }
-                  if (ncarried < kSeparatorMaxRemembered &&
-                      CaptureSeparatorWindow(f, W, H, taken, ntaken,
-                                             carried[ncarried]))
-                    ++ncarried;
-                  found++;
-                }
+            comp[n++] = idx;
+          };
+          for (uint32_t x = c0; x <= c1; ++x)
+            for (uint32_t y = r0; y <= r1; ++y)
+              if (inLine(x, y)) push((uint32_t)(y * W + x));
+          for (uint32_t k = 0; k < n && !tooBig; ++k) {
+            const uint32_t cx = comp[k] % W, cy = comp[k] / W;
+            for (int oy = -1; oy <= 1; ++oy)
+              for (int ox = -1; ox <= 1; ++ox) {
+                const int32_t nx = (int32_t)cx + ox, ny = (int32_t)cy + oy;
+                if (nx < 0 || ny < 0 || nx >= (int32_t)W || ny >= (int32_t)H)
+                  continue;
+                if (f[(size_t)ny * W + nx] == color)
+                  push((uint32_t)(ny * W + nx));
               }
-              c0 = c1;
-            }
           }
-          r0 = r1;
+          uint32_t cminx = W, cmaxx = 0, cminy = H, cmaxy = 0;
+          for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t cx = comp[k] % W, cy = comp[k] / W;
+            if (cx < cminx) cminx = cx;
+            if (cx > cmaxx) cmaxx = cx;
+            if (cy < cminy) cminy = cy;
+            if (cy > cmaxy) cmaxy = cy;
+          }
+          const bool wholeShapeFits = !tooBig && (cmaxx - cminx + 1) <= 2 &&
+                                      (cmaxy - cminy + 1) <= maxRise + 2;
+          uint32_t taken[kSeparatorMaxComponent];
+          uint32_t ntaken = 0;
+          const auto mark = [&](uint32_t idx) {
+            if (ntaken < kSeparatorMaxComponent) taken[ntaken++] = idx;
+            if (separatorMask[idx]) return;
+            separatorMask[idx] = 1;
+            if (separatorPixelCount < kSeparatorMaxPixels)
+              separatorPixels[separatorPixelCount++] = idx;
+          };
+          if (wholeShapeFits) {
+            for (uint32_t k = 0; k < n; ++k) mark(comp[k]);
+          } else {
+            for (uint32_t x = c0; x <= c1; ++x)
+              for (uint32_t y = r0; y <= r1; ++y)
+                if (inLine(x, y)) mark((uint32_t)(y * W + x));
+          }
+          if (ncarried < kSeparatorMaxRemembered &&
+              CaptureSeparatorWindow(f, W, H, taken, ntaken, carried[ncarried]))
+            ++ncarried;
+          found++;
         }
-        g0 = g1 + 1;
       }
-      runStart = runEnd;
+      c0 = c1;
     }
   }
 
@@ -3034,9 +3076,20 @@ static uint32_t DetectSeparators(uint32_t W, uint32_t H) {
   // Only ever adds. A separator this frame found on its own is already in the
   // mask, and its window was captured a moment ago from the same picture, so
   // it needs no help; one it lost is put back exactly as it was.
+  //
+  // One whose window changed is not marked, but stays on the list behind the
+  // others, as long as there is room. What crosses a score -- a ring, a ball, a
+  // spark -- covers a separator for a few frames and is still over the digits
+  // beside it when it has left the separator. The picture around that one is
+  // then what it was, and so is the decision.
+  uint32_t nwaiting = 0;
+  static RememberedSeparator waiting[kSeparatorMaxRemembered];
   for (uint32_t i = 0; i < rememberedSeparatorCount; ++i) {
     const RememberedSeparator& r = rememberedSeparators[i];
-    if (!SeparatorWindowUnchanged(f, W, H, r)) continue;
+    if (!SeparatorWindowUnchanged(f, W, H, r)) {
+      waiting[nwaiting++] = r;
+      continue;
+    }
     bool alreadyMarked = true;
     for (uint32_t k = 0; k < r.n; ++k)
       if (!separatorMask[r.px[k]]) {
@@ -3055,6 +3108,8 @@ static uint32_t DetectSeparators(uint32_t W, uint32_t H) {
     carried[ncarried++] = r;
     found++;
   }
+  for (uint32_t i = 0; i < nwaiting && ncarried < kSeparatorMaxRemembered; ++i)
+    carried[ncarried++] = waiting[i];
 
   rememberedSeparatorCount = ncarried;
   for (uint32_t i = 0; i < ncarried; ++i) rememberedSeparators[i] = carried[i];
@@ -3865,18 +3920,13 @@ static bool AllocateFrameWorkBuffers(void) {
   separatorFreeFrame = (uint16_t*)malloc(px * sizeof(uint16_t));
   // Zeroed and kept that way: each use clears what it wrote.
   separatorOnlyFrame = (uint16_t*)calloc(px, sizeof(uint16_t));
-  // One block of fheight counters per colour, plus one more used as scratch
-  // for the per-column-group row counts.
-  separatorRowCount = (uint32_t*)malloc((kSeparatorMaxColors + 1) *
-                                        g_serumData.fheight * sizeof(uint32_t));
+  separatorRowCount = (uint32_t*)malloc(g_serumData.fheight * sizeof(uint32_t));
   separatorDescends = (uint8_t*)malloc(g_serumData.fwidth);
-  separatorColors = (uint16_t*)malloc(kSeparatorMaxColors * sizeof(uint16_t));
-  separatorColPresent =
-      (uint8_t*)malloc((size_t)kSeparatorMaxColors * g_serumData.fwidth);
-  separatorColRun =
-      (uint8_t*)malloc((size_t)kSeparatorMaxColors * g_serumData.fwidth);
-  separatorColLastRow =
-      (uint8_t*)malloc((size_t)kSeparatorMaxColors * g_serumData.fwidth);
+  // No two pixels that touch start a shape each, so half the pixels would do.
+  separatorShapes = (SeparatorShape*)malloc((px + 1) * sizeof(SeparatorShape));
+  separatorShapeOf = (uint32_t*)malloc(px * sizeof(uint32_t));
+  separatorShapeStart =
+      (uint32_t*)malloc(g_serumData.fwidth * sizeof(uint32_t));
   separatorTextFrame = (uint16_t*)malloc(px * sizeof(uint16_t));
   upscaleIndexPlane = (uint32_t*)malloc(px * 4 * sizeof(uint32_t));
   upscaleBackgroundFreeIndexPlane =
@@ -3895,11 +3945,10 @@ static bool AllocateFrameWorkBuffers(void) {
   hdDynaLayerMap = (uint8_t*)calloc(px * 4, 1);
   return frameshape && scaledLayerCoverage && frameLayerCoverage &&
          separatorMask && separatorFreeFrame && separatorRowCount &&
-         separatorDescends && separatorColors && separatorColPresent &&
-         separatorColRun && separatorColLastRow && separatorTextFrame &&
-         separatorOnlyFrame && upscaleIndexPlane &&
-         upscaleBackgroundFreeIndexPlane && upscaleFillMarked &&
-         upscaleFillColour && upscaleFillUnderlay &&
+         separatorDescends && separatorShapes && separatorShapeOf &&
+         separatorShapeStart && separatorTextFrame && separatorOnlyFrame &&
+         upscaleIndexPlane && upscaleBackgroundFreeIndexPlane &&
+         upscaleFillMarked && upscaleFillColour && upscaleFillUnderlay &&
          upscaleFillUnderlayRotation && sdDynaLayerMap && sdShadowColour &&
          sdShadowClaim && hdDynaLayerMap;
 }
